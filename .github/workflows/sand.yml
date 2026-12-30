@@ -1,0 +1,31 @@
+name: sand
+
+# Rebuilds and tests toys/sand. If sand.c changed, the new sand.wasm is committed
+# to the pull request branch. This workflow does not deploy; Pages does that on merge.
+on:
+  pull_request:
+    paths: ['toys/sand/**', '.github/workflows/sand.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.head_ref }}
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+      - run: make -B test CLANG=clang-18
+        working-directory: toys/sand
+      - name: Commit the rebuilt sand.wasm
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          git add toys/sand/sand.wasm
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Rebuild sand.wasm'
+          git push
