@@ -65,3 +65,47 @@ test('steps conserve every material', async () => {
   run(1000);
   assert.deepEqual([EMPTY, SAND, WATER, STONE].map(count), before);
 });
+
+// Down, then 45-degree steps towards the right, as in sand.c.
+const DIRECTIONS = [[0, 1], [1, 1], [1, 0], [1, -1], [0, -1], [-1, -1], [-1, 0], [-1, 1]];
+
+test('a grain follows gravity one cell per step in all eight directions', async () => {
+  for (const [dir, [dx, dy]] of DIRECTIONS.entries()) {
+    const { sim, cells, at, run } = await world(9, 9);
+    sim.set_gravity(dir);
+    cells[4 * 9 + 4] = SAND;
+    run(1);
+    assert.equal(at(4 + dx, 4 + dy), SAND, `direction ${dir}, first step`);
+    run(3);
+    assert.equal(at(4 + 4 * dx, 4 + 4 * dy), SAND, `direction ${dir}, at the edge`);
+  }
+});
+
+test('water settles at the edge or corner that gravity points to', async () => {
+  for (const [dir, [dx, dy]] of DIRECTIONS.entries()) {
+    const { sim, count, cells, run } = await world(20, 20);
+    sim.set_gravity(dir);
+    for (let y = 8; y < 12; y++) for (let x = 5; x < 15; x++) cells[y * 20 + x] = WATER;
+    run(1000);
+    // Depth along gravity: 0 for a cell against the edge or corner.
+    const reach = (19 / 2) * (Math.abs(dx) + Math.abs(dy));
+    const deepest = Math.max(...[...cells.keys()].filter((i) => (cells[i] & 7) === WATER)
+      .map((i) => reach - ((i % 20 - 9.5) * dx + (Math.floor(i / 20) - 9.5) * dy)));
+    assert.equal(count(WATER), 40);
+    assert.ok(deepest <= (dx && dy ? 10 : 3), `direction ${dir}: depth ${deepest}`);
+  }
+});
+
+test('a diagonal stone wall does not leak in any direction', async () => {
+  for (let dir = 0; dir < 8; dir++) {
+    const { sim, cells, count, run } = await world(16, 16);
+    for (let i = 0; i < 16; i++) cells[i * 16 + i] = STONE;
+    for (let y = 0; y < 16; y++) for (let x = y + 6; x < 16; x++) cells[y * 16 + x] = x & 1 ? SAND : WATER;
+    const before = count(SAND) + count(WATER);
+    sim.set_gravity(dir);
+    run(300);
+    let above = 0;
+    for (let y = 0; y < 16; y++) for (let x = y + 1; x < 16; x++) above += cells[y * 16 + x] !== EMPTY;
+    assert.equal(above, before, `direction ${dir}`);
+  }
+});

@@ -12,8 +12,11 @@ body { margin:0; height:100dvh; display:flex; flex-direction:column; background:
   font:600 15px/1.2 ui-rounded,"Avenir Next",system-ui,sans-serif; color:var(--ink);
   padding-top:env(safe-area-inset-top) }
 #stage { flex:1; min-height:0; display:grid; place-items:center; overflow:hidden; background:var(--sky) }
-canvas { display:block; width:100%; height:100%; object-fit:contain; image-rendering:pixelated;
+#stage { position:relative }
+canvas { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); image-rendering:pixelated;
   touch-action:none; cursor:crosshair; -webkit-user-select:none; user-select:none }
+#note { position:absolute; top:12px; left:12px; right:12px; margin:0 auto; max-width:44ch; padding:12px 14px;
+  border-radius:8px; background:var(--ink); color:#fff }
 #error { margin:0; padding:24px; max-width:44ch }
 [hidden] { display:none !important }
 #tools { display:flex; gap:6px; justify-content:center;
@@ -27,20 +30,22 @@ button[aria-pressed=true] { background:var(--sky); color:var(--ink) }
 button[aria-pressed=true]::before { box-shadow:none }
 button[aria-pressed=true][data-m="0"]::before { box-shadow:inset 0 0 0 1.5px var(--ink) }
 button:focus-visible { outline:3px solid #fff; outline-offset:-3px }
-#clear { padding-top:22px }
-#clear::before { display:none }
+#clear, #tilt { padding-top:22px }
+#clear::before, #tilt::before { display:none }
 </style>
 </head>
 <body>
 <main id="stage">
   <canvas aria-label="Sand simulation. Draw with a pointer to add material."></canvas>
   <p id="error" role="alert" hidden></p>
+  <p id="note" role="status" hidden></p>
 </main>
 <div id="tools" role="toolbar" aria-label="Materials">
   <button data-m="1" aria-pressed="true" style="--c:#d9a03c">Sand</button>
   <button data-m="2" aria-pressed="false" style="--c:#2b6f9e">Water</button>
   <button data-m="3" aria-pressed="false" style="--c:#8b8290">Stone</button>
   <button data-m="0" aria-pressed="false">Erase</button>
+  <button id="tilt" aria-pressed="false" hidden>Tilt</button>
   <button id="clear">Clear</button>
 </div>
 <script type="module">
@@ -52,6 +57,18 @@ const [SAND, WATER, STONE] = [1, 2, 3];
 const stage = document.getElementById('stage');
 const canvas = document.querySelector('canvas');
 const tools = document.getElementById('tools');
+const note = document.getElementById('note');
+
+// Rotates a vector clockwise on screen, where y points down.
+function turn(x, y, degrees) {
+  const a = degrees * Math.PI / 180;
+  return [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+}
+const screenAngle = () => screen.orientation?.angle ?? window.orientation ?? 0;
+function say(text) {
+  note.textContent = text;
+  note.hidden = false;
+}
 
 async function start() {
   const { instance } = await WebAssembly.instantiateStreaming(fetch('sand.wasm'));
@@ -71,11 +88,82 @@ async function start() {
   const image = new ImageData(
     new Uint8ClampedArray(sim.memory.buffer, sim.pixels_ptr(), w * h * 4), w, h);
 
+  // Fits the canvas to the stage. While tilt is on, the canvas is turned back when
+  // the browser rotates the page, so the picture stays fixed to the phone.
+  let turned = 0, scale = 1;
+  function layout() {
+    turned = tilting ? tiltBase - screenAngle() : 0;
+    const [W, H] = [stage.clientWidth, stage.clientHeight];
+    scale = turned % 180 ? Math.min(W / h, H / w) : Math.min(W / w, H / h);
+    canvas.style.width = `${w * scale}px`;
+    canvas.style.height = `${h * scale}px`;
+    canvas.style.transform = `translate(-50%,-50%) rotate(${turned}deg)`;
+  }
+
+  // Gravity: one of eight directions, in 45-degree steps from down towards the right.
+  let gravity = 0;
+  const setGravity = (dir) => sim.set_gravity(gravity = dir);
+
+  let tilting = false, tiltBase = 0;
+  function onOrientation({ beta, gamma }) {
+    if (!tilting || beta === null || gamma === null) return;
+    note.hidden = true;
+    clearTimeout(sensorTimer);
+    const b = beta * Math.PI / 180, g = gamma * Math.PI / 180;
+    const [x, y] = turn(Math.cos(b) * Math.sin(g), Math.sin(b), -tiltBase);
+    if (Math.hypot(x, y) < .2) return; // nearly flat: keep the last direction
+    const eighths = Math.atan2(x, y) / (Math.PI / 4);
+    const off = ((eighths - gravity + 12) % 8 + 8) % 8 - 4;
+    // Switch a little past the halfway point, so the direction does not flicker.
+    if (Math.abs(off) > .63) setGravity((Math.round(eighths) + 8) % 8);
+  }
+
+  let sensorTimer;
+  async function toggleTilt() {
+    if (tilting) {
+      tilting = false;
+      removeEventListener('deviceorientation', onOrientation);
+      clearTimeout(sensorTimer);
+      setGravity(0);
+    } else {
+      // iOS asks for permission, and only in response to a tap.
+      const answer = await DeviceOrientationEvent.requestPermission?.().catch(() => 'denied');
+      if (answer === 'denied') return say('Motion access is off. To allow it, close and reopen your browser, then tap Tilt again.');
+      if (tilting) return;
+      tilting = true;
+      tiltBase = screenAngle();
+      addEventListener('deviceorientation', onOrientation);
+      sensorTimer = setTimeout(() => {
+        if (tilting) toggleTilt();
+        say('No motion sensor data is available in this browser.');
+      }, 2000);
+    }
+    tiltButton.ariaPressed = String(tilting);
+    layout();
+  }
+  const tiltButton = document.getElementById('tilt');
+  tiltButton.hidden = !('DeviceOrientationEvent' in window && matchMedia('(pointer: coarse)').matches);
+
+  // On a keyboard, the arrow keys set the direction instead.
+  const ARROWS = { ArrowDown: 0, ArrowRight: 2, ArrowUp: 4, ArrowLeft: 6 };
+  addEventListener('keydown', (e) => {
+    if (tilting || !(e.key in ARROWS)) return;
+    e.preventDefault();
+    demoSteps = 0;
+    setGravity(ARROWS[e.key]);
+  });
+
+  layout();
+  new ResizeObserver(layout).observe(stage);
+  screen.orientation?.addEventListener('change', layout);
+
   let brush = SAND;
   tools.addEventListener('click', ({ target }) => {
     const button = target.closest('button');
     if (!button) return;
     demoSteps = 0;
+    note.hidden = true;
+    if (button.id === 'tilt') return void toggleTilt();
     if (button.id === 'clear') return void sim.init(w, h);
     brush = Number(button.dataset.m);
     for (const b of tools.querySelectorAll('[data-m]')) b.ariaPressed = String(b === button);
@@ -85,11 +173,9 @@ async function start() {
   const strokes = new Map();
   const toCell = (e) => {
     const box = canvas.getBoundingClientRect();
-    const scale = Math.min(box.width / w, box.height / h);
-    return [
-      Math.floor((e.clientX - box.left - (box.width - w * scale) / 2) / scale),
-      Math.floor((e.clientY - box.top - (box.height - h * scale) / 2) / scale),
-    ];
+    const [x, y] = turn(e.clientX - box.left - box.width / 2,
+                        e.clientY - box.top - box.height / 2, -turned);
+    return [Math.floor(x / scale + w / 2), Math.floor(y / scale + h / 2)];
   };
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button) return;
