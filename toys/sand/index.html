@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sand</title>
+<meta name="description" content="A falling-sand toy written in C and compiled to WebAssembly.">
+<style>
+:root { --sky:#cfe3e8; --ink:#2f2a33; --stone:#4d4650; color-scheme:light }
+* { box-sizing:border-box }
+body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--stone);
+  font:600 15px/1.2 ui-rounded,"Avenir Next",system-ui,sans-serif; color:var(--ink);
+  padding-top:env(safe-area-inset-top) }
+#stage { flex:1; min-height:0; display:grid; place-items:center; overflow:hidden; background:var(--sky) }
+canvas { display:block; width:100%; height:100%; object-fit:contain; image-rendering:pixelated;
+  touch-action:none; cursor:crosshair; -webkit-user-select:none; user-select:none }
+#error { margin:0; padding:24px; max-width:44ch }
+[hidden] { display:none !important }
+#tools { display:flex; gap:6px; justify-content:center;
+  padding:8px 8px calc(8px + env(safe-area-inset-bottom)) }
+button { flex:1 1 0; min-width:0; max-width:120px; min-height:48px; padding:0 4px; border:0;
+  border-radius:8px; font:inherit; color:#fff; background:transparent; cursor:pointer;
+  touch-action:manipulation }
+button::before { content:""; display:block; width:18px; height:18px; margin:0 auto 4px;
+  border-radius:4px; background:var(--c,transparent); box-shadow:inset 0 0 0 1.5px #ffffff80 }
+button[aria-pressed=true] { background:var(--sky); color:var(--ink) }
+button[aria-pressed=true]::before { box-shadow:none }
+button[aria-pressed=true][data-m="0"]::before { box-shadow:inset 0 0 0 1.5px var(--ink) }
+button:focus-visible { outline:3px solid #fff; outline-offset:-3px }
+#clear { padding-top:22px }
+#clear::before { display:none }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas aria-label="Sand simulation. Draw with a pointer to add material."></canvas>
+  <p id="error" role="alert" hidden></p>
+</main>
+<div id="tools" role="toolbar" aria-label="Materials">
+  <button data-m="1" aria-pressed="true" style="--c:#d9a03c">Sand</button>
+  <button data-m="2" aria-pressed="false" style="--c:#2b6f9e">Water</button>
+  <button data-m="3" aria-pressed="false" style="--c:#8b8290">Stone</button>
+  <button data-m="0" aria-pressed="false">Erase</button>
+  <button id="clear">Clear</button>
+</div>
+<script type="module">
+const CELL = 3;        // CSS pixels per grid cell
+const BRUSH = 5;       // radius in cells
+const STEP_MS = 1000 / 90;
+const [SAND, WATER, STONE] = [1, 2, 3];
+
+const stage = document.getElementById('stage');
+const canvas = document.querySelector('canvas');
+const tools = document.getElementById('tools');
+
+async function start() {
+  const { instance } = await WebAssembly.instantiateStreaming(fetch('sand.wasm'));
+  const sim = instance.exports;
+
+  // The grid is sized once, to fit the page as it loads. MAX_CELLS in sand.c is 512 * 512.
+  const cell = Math.max(CELL, Math.sqrt(stage.clientWidth * stage.clientHeight / (512 * 512)));
+  const w = Math.max(1, Math.floor(stage.clientWidth / cell));
+  const h = Math.max(1, Math.floor(stage.clientHeight / cell));
+  if (!sim.init(w, h)) throw new Error(`Unsupported grid size: ${w} x ${h}`);
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+
+  // A view into WebAssembly memory, so render() output needs no extra copy.
+  // It stays valid because sand.c never grows its memory.
+  const image = new ImageData(
+    new Uint8ClampedArray(sim.memory.buffer, sim.pixels_ptr(), w * h * 4), w, h);
+
+  let brush = SAND;
+  tools.addEventListener('click', ({ target }) => {
+    const button = target.closest('button');
+    if (!button) return;
+    demoSteps = 0;
+    if (button.id === 'clear') return void sim.init(w, h);
+    brush = Number(button.dataset.m);
+    for (const b of tools.querySelectorAll('[data-m]')) b.ariaPressed = String(b === button);
+  });
+
+  // One stroke per pointer, so several fingers can draw at once.
+  const strokes = new Map();
+  const toCell = (e) => {
+    const box = canvas.getBoundingClientRect();
+    const scale = Math.min(box.width / w, box.height / h);
+    return [
+      Math.floor((e.clientX - box.left - (box.width - w * scale) / 2) / scale),
+      Math.floor((e.clientY - box.top - (box.height - h * scale) / 2) / scale),
+    ];
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button) return;
+    demoSteps = 0;
+    canvas.setPointerCapture(e.pointerId);
+    const p = toCell(e);
+    strokes.set(e.pointerId, p);
+    sim.paint(...p, ...p, BRUSH, brush);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const from = strokes.get(e.pointerId);
+    if (!from) return;
+    const to = toCell(e);
+    sim.paint(...from, ...to, BRUSH, brush);
+    strokes.set(e.pointerId, to);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'])
+    canvas.addEventListener(type, (e) => strokes.delete(e.pointerId));
+
+  // Opening scene: two ledges, with sand and water poured over them until first input.
+  const at = (x, y) => [Math.round(x * w), Math.round(y * h)];
+  sim.paint(...at(.12, .42), ...at(.5, .52), 2, STONE);
+  sim.paint(...at(.88, .64), ...at(.45, .74), 2, STONE);
+  let demoSteps = 400;
+
+  let last = performance.now(), owed = 0;
+  requestAnimationFrame(function frame(now) {
+    owed = Math.min(owed + Math.max(0, now - last), 100); // do not catch up after a pause
+    last = now;
+    for (; owed >= STEP_MS; owed -= STEP_MS) {
+      if (demoSteps > 0) {
+        demoSteps--;
+        sim.paint(...at(.3, .05), ...at(.3, .05), 3, SAND);
+        sim.paint(...at(.7, .05), ...at(.7, .05), 3, WATER);
+      }
+      for (const p of strokes.values()) sim.paint(...p, ...p, BRUSH, brush);
+      sim.step();
+    }
+    sim.render();
+    ctx.putImageData(image, 0, 0);
+    requestAnimationFrame(frame);
+  });
+}
+
+start().catch((err) => {
+  console.error(err);
+  canvas.hidden = tools.hidden = true;
+  const p = document.getElementById('error');
+  p.textContent = location.protocol === 'file:'
+    ? 'This page must be served over HTTP. Run "make serve", then open http://localhost:8000.'
+    : 'The simulation could not load. Reload the page to try again.';
+  p.hidden = false;
+});
+</script>
+</body>
+</html>
