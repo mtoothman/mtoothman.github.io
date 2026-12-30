@@ -6,6 +6,7 @@ LDFLAGS = -Wl,--no-entry -Wl,--strip-all
 
 sand.wasm: sand.c Makefile
 	$(CLANG) $(CFLAGS) $(LDFLAGS) -o $@ $<
+	chmod 644 $@ # wasm-ld marks its output executable
 
 .PHONY: test serve
 test: sand.wasm
